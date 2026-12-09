@@ -1,0 +1,275 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0f766e">
+<title>Equipo Multimedia</title>
+<style>
+:root{--bg:#f2f5f4;--card:#fff;--txt:#14201e;--sub:#5d6e6a;--ac:#0f766e;--line:#d8e0de}
+@media (prefers-color-scheme:dark){:root{--bg:#0e1514;--card:#17211f;--txt:#e8f0ee;--sub:#93a6a2;--ac:#2dd4bf;--line:#273532}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:16px/1.4 system-ui,sans-serif}
+main{max-width:560px;margin:auto;padding:16px}
+h1{font-size:22px;margin:4px 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin-bottom:12px}
+button,.btn{font:inherit;border-radius:10px;padding:11px 14px;border:1px solid var(--line);background:var(--card);color:var(--txt)}
+button,.btn{cursor:pointer;font-weight:600;text-decoration:none;display:inline-block;text-align:center}
+.pri{background:var(--ac);border-color:var(--ac);color:var(--card);width:100%}
+.sub{color:var(--sub);font-size:14px}
+.name{font-weight:600;overflow-wrap:anywhere}
+.row{display:flex;gap:8px;margin-top:10px}
+.row>*{flex:1}
+progress{width:100%;margin-top:8px;accent-color:var(--ac)}
+[hidden]{display:none!important}
+#viewer{position:fixed;inset:0;background:#000e;display:flex;flex-direction:column;padding:12px;gap:10px;z-index:9}
+#stage{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+#stage>*{max-width:100%;max-height:100%}
+#stage iframe,#stage pre{width:100%;height:100%;border:0;background:#fff;color:#111}
+#stage pre{overflow:auto;white-space:pre-wrap;padding:12px;margin:0}
+</style>
+</head>
+<body>
+<main>
+<h1>📁 Equipo Multimedia</h1>
+<div id="status" class="card sub" role="status">Cargando…</div>
+
+<div class="card">
+  <div id="count" class="sub"></div>
+  <div class="row"><button id="share">Compartir enlace</button></div>
+</div>
+<label class="btn pri" style="margin-bottom:12px">➕ Subir archivos
+  <input id="pick" type="file" multiple hidden>
+</label>
+<div id="files"></div>
+</main>
+
+<div id="viewer" hidden><div id="stage"></div><button id="close">Cerrar</button></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+// Punto de encuentro de tu equipo (no lo compartas fuera)
+const PRINCIPAL = 'eqmm-7d41af3e6038b43d7257';
+const CHUNK = 16 * 1024;
+const files = new Map();   // id -> {id,name,size,type,blob?,owner?,progress?,want?}
+const peers = new Map();   // peerId -> {conn,queue,sending,incoming}
+let peer, isHost = false, retry;
+
+const status = t => $('status').textContent = t;
+const randomCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)),
+  n => 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'[n % 32]).join('');
+const fmtSize = n => n < 1024 ? n + ' B' : n < 1048576 ? (n/1024).toFixed(0) + ' KB'
+  : n < 1073741824 ? (n/1048576).toFixed(1) + ' MB' : (n/1073741824).toFixed(2) + ' GB';
+const meta = f => ({id:f.id, name:f.name, size:f.size, type:f.type});
+
+// El primero en abrir recibe a los demás; si se va, otro toma su lugar.
+function enter(asHost = true) {
+  if (typeof Peer === 'undefined') return status('No se pudo cargar. Revisa tu internet y recarga.');
+  isHost = asHost;
+  status('Conectando…');
+  const me = peer = asHost ? new Peer(PRINCIPAL) : new Peer();
+  me.on('open', () => {
+    if (asHost) return status('✅ Listo. Esperando a los demás…');
+    connect(PRINCIPAL);
+    setTimeout(() => { if (me === peer && !peers.has(PRINCIPAL)) restart(); }, 15000);
+  });
+  me.on('connection', c => { if (me === peer) setup(c); });
+  me.on('disconnected', () => { if (me === peer && !me.destroyed) me.reconnect(); });
+  me.on('error', e => {
+    if (me !== peer) return;
+    if (e.type === 'unavailable-id' && asHost) { me.destroy(); enter(false); }
+    else if (e.type === 'peer-unavailable') { if (!peers.has(PRINCIPAL)) restart(); }
+    else if (!peers.size) restart();
+  });
+}
+
+function restart() {
+  if (retry) return;
+  const old = peer; peer = null;
+  peers.clear();
+  for (const [id, f] of files) {
+    if (!f.blob) files.delete(id); else delete f.owner;
+  }
+  if (old) old.destroy();
+  status('Reconectando…'); render();
+  retry = setTimeout(() => { retry = null; enter(); }, 1000 + Math.random() * 2000);
+}
+
+function connect(id) { setup(peer.connect(id, {reliable:true, serialization:'raw'})); }
+
+function setup(conn) {
+  const p = {conn, queue:[], sending:false, incoming:null, seen:Date.now()};
+  conn.on('open', () => {
+    conn.dataChannel.binaryType = 'arraybuffer';
+    // El anfitrión presenta al nuevo con los demás
+    if (isHost) send(p, {t:'peers', ids:[...peers.keys()]});
+    peers.set(conn.peer, p);
+    send(p, {t:'list', files:[...files.values()].filter(f => f.blob).map(meta)});
+    status('✅ Conectado'); render();
+  });
+  conn.on('data', d => receive(p, d));
+  conn.on('close', () => drop(p));
+  conn.on('error', () => drop(p));
+}
+
+function drop(p) {
+  if (peers.get(p.conn.peer) !== p) return;
+  peers.delete(p.conn.peer);
+  if (p.conn.peer === PRINCIPAL) return restart();
+  for (const [id, f] of files) {
+    if (f.owner !== p.conn.peer) continue;
+    if (f.blob) delete f.owner; else files.delete(id);
+  }
+  status('Un dispositivo se desconectó.'); render();
+}
+
+const send = (p, msg) => { if (p.conn.open) p.conn.send(JSON.stringify(msg)); };
+
+function receive(p, d) {
+  p.seen = Date.now();
+  if (typeof d !== 'string') {                       // trozo de archivo
+    const inc = p.incoming; if (!inc) return;
+    inc.parts.push(d); inc.got += d.byteLength;
+    const pct = inc.f.size ? Math.floor(inc.got / inc.f.size * 100) : 100;
+    if (pct !== inc.f.progress) { inc.f.progress = pct; const bar = $('p-' + inc.f.id); if (bar) bar.value = pct; }
+    return;
+  }
+  const m = JSON.parse(d);
+  if (m.t === 'peers') m.ids.forEach(id => { if (id !== peer.id && !peers.has(id)) connect(id); });
+  if (m.t === 'list') {
+    for (const f of m.files) if (!files.has(f.id) && /^[A-Z0-9]+$/.test(f.id))
+      files.set(f.id, {...meta(f), owner:p.conn.peer});
+    render();
+  }
+  if (m.t === 'get') { const f = files.get(m.id); if (f && f.blob) { p.queue.push(f); pump(p); } }
+  if (m.t === 'start') { const f = files.get(m.id); p.incoming = f ? {f, parts:[], got:0} : null; }
+  if (m.t === 'end' && p.incoming) {
+    const {f, parts, got} = p.incoming; p.incoming = null;
+    delete f.progress;
+    if (got === f.size) {
+      f.blob = new Blob(parts, {type:safeType(f)});
+      const want = f.want; delete f.want; render();
+      if (want === 'view') view(f); else save(f);
+      // ahora este celular también lo puede compartir
+      peers.forEach(o => send(o, {t:'list', files:[meta(f)]}));
+    } else { status('El archivo llegó incompleto. Intenta otra vez.'); render(); }
+  }
+}
+
+// Un archivo a la vez por conexión, sin saturar la memoria
+async function pump(p) {
+  if (p.sending) return;
+  p.sending = true;
+  try {
+    while (p.queue.length && p.conn.open) {
+      const f = p.queue.shift();
+      send(p, {t:'start', id:f.id});
+      for (let o = 0; o < f.size && p.conn.open; o += CHUNK) {
+        const buf = await f.blob.slice(o, o + CHUNK).arrayBuffer();
+        while (p.conn.open && p.conn.dataChannel.bufferedAmount > 1048576)
+          await new Promise(r => setTimeout(r, 20));
+        if (p.conn.open) p.conn.send(buf);
+      }
+      send(p, {t:'end', id:f.id});
+    }
+  } finally { p.sending = false; }
+}
+
+// Solo estos tipos se abren dentro de la app; lo demás se descarga
+function kind(f) {
+  const t = f.type || '';
+  if (t.startsWith('image/')) return 'img';
+  if (t.startsWith('video/')) return 'video';
+  if (t.startsWith('audio/')) return 'audio';
+  if (t === 'application/pdf') return 'pdf';
+  if (t === 'text/plain' || t === 'text/csv') return 'text';
+  return null;
+}
+const safeType = f => kind(f) ? f.type : 'application/octet-stream';
+
+function request(f, want) {
+  if (f.blob) return want === 'view' ? view(f) : save(f);
+  const p = peers.get(f.owner);
+  if (!p || f.progress !== undefined) return;
+  f.progress = 0; f.want = want; send(p, {t:'get', id:f.id}); render();
+}
+
+const url = f => f.url || (f.url = URL.createObjectURL(f.blob));
+
+function save(f) {
+  const a = document.createElement('a');
+  a.href = url(f); a.download = f.name; document.body.append(a); a.click(); a.remove();
+}
+
+async function view(f) {
+  const k = kind(f);
+  if (k === 'pdf') {            // Android no muestra PDF dentro de la página
+    $('stage').replaceChildren(Object.assign(document.createElement('a'),
+      {href:url(f), target:'_blank', className:'btn', textContent:'Abrir PDF'}));
+  } else {
+    const el = document.createElement(k === 'text' ? 'pre' : k);
+    if (k === 'text') el.textContent = await f.blob.slice(0, 200000).text();
+    else { el.src = url(f); if (k !== 'img') { el.controls = true; el.playsInline = true; } }
+    $('stage').replaceChildren(el);
+  }
+  $('viewer').hidden = false;
+}
+
+function render() {
+  $('count').textContent = `${peers.size + 1} dispositivo(s) conectado(s)`;
+  const el = (tag, cls, text) => Object.assign(document.createElement(tag), {className:cls||'', textContent:text||''});
+  const cards = [...files.values()].reverse().map(f => {
+    const card = el('div', 'card');
+    card.append(el('div', 'name', f.name), el('div', 'sub', fmtSize(f.size)));
+    if (f.progress !== undefined) {
+      const bar = el('progress'); bar.id = 'p-' + f.id; bar.max = 100; bar.value = f.progress; card.append(bar);
+    } else {
+      const row = el('div', 'row');
+      if (kind(f)) { const b = el('button', '', '👁 Ver'); b.onclick = () => request(f, 'view'); row.append(b); }
+      const b = el('button', '', '⬇ Descargar'); b.onclick = () => request(f, 'save'); row.append(b);
+      card.append(row);
+    }
+    return card;
+  });
+  $('files').replaceChildren(...(cards.length ? cards : [el('p', 'sub', 'Todavía no hay archivos.')]));
+}
+
+$('pick').onchange = e => {
+  const added = [...e.target.files].map(file => {
+    const f = {id:randomCode() + randomCode(), name:file.name, size:file.size, type:file.type, blob:file};
+    files.set(f.id, f); return meta(f);
+  });
+  peers.forEach(p => send(p, {t:'list', files:added}));
+  e.target.value = ''; render();
+};
+$('share').onclick = async () => {
+  const link = location.href.split('#')[0];
+  try {
+    if (navigator.share) await navigator.share({title:'Equipo Multimedia', url:link});
+    else { await navigator.clipboard.writeText(link); status('Enlace copiado.'); }
+  } catch {}
+};
+$('close').onclick = () => { $('viewer').hidden = true; $('stage').replaceChildren(); };
+window.onbeforeunload = e => { if (peers.size) e.preventDefault(); };
+
+// Detecta a quien cerró o apagó la pantalla sin avisar
+setInterval(() => {
+  peers.forEach(p => {
+    if (Date.now() - p.seen > 30000) { drop(p); p.conn.close(); }
+    else send(p, {t:'ping'});
+  });
+}, 5000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  peers.forEach(p => p.seen = Date.now());
+  if (peer && peer.destroyed) restart();
+});
+window.addEventListener('pagehide', () => { if (peer) peer.destroy(); });
+window.addEventListener('pageshow', e => { if (e.persisted) restart(); });
+
+render();
+enter();
+</script>
+</body>
+</html>
